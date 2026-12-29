@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>스페인어 공부 통합 검색 · Manual Sync v13</title>
+    <title>스페인어 공부 통합 검색 · Manual Sync v14</title>
     <meta name="referrer" content="no-referrer" />
     <script defer src="xlsx.full.min.js"></script>
     <style>
@@ -365,7 +365,7 @@
             불러와 저장한 변경 사항을 병합합니다.
           </div>
         </div>
-        <div style="font-size: 12px; color: var(--muted)">WordsDB Master · Manual Sync v13</div>
+        <div style="font-size: 12px; color: var(--muted)">WordsDB Master · Manual Sync v14</div>
       </header>
       <div class="card">
         <div class="toolbar">
@@ -387,6 +387,11 @@
           ⚠️ Excel 기능을 사용하려면 index.html과 같은 폴더에 xlsx.full.min.js가 있어야 합니다.
         </div>
         <div id="storageWarning" class="warn" role="alert"></div>
+        <div id="repairPanel" class="kpi" style="display:none">
+          <span id="repairInfo"></span>
+          <button class="btn small" id="localViewBtn">로컬 자료 보기</button>
+          <button class="btn small green" id="repairCacheBtn" hidden>캐시 복구</button>
+        </div>
         <div id="recovery" hidden>
           <span id="draftLabel"></span> <button class="btn green" id="resumeBtn">이어서 입력</button>
         </div>
@@ -656,6 +661,7 @@
       }
       // v9 캐시(마지막 서버 상태) + 미전송 작업. 시작할 때 기존 저장소를 변경하지 않는다.
       const LS_DRAFT = 'spanish_vocab_form_draft_v12';
+      const LS_CACHE_ARCHIVE = "spanish_cache_recovery_archive_v14";
       const tracked = [LS_CACHE, LS_PENDING, LS_LEGACY_CUSTOM, LS_LEGACY_MIGRATED, LS_CLOUD_URL];
       const raw = new Map();
       let base = [],
@@ -668,6 +674,9 @@
         blocked = false,
         cloudLoaded = false,
         cloudUrl = DEFAULT_CLOUD_URL;
+      let localIssues = [], localNotices = [], remotePreview = null, previewActive = false;
+      const viewRows = () => previewActive && remotePreview ? remotePreview.rows : masterRows;
+      const readOnly = () => blocked || !!remotePreview;
       function warning(message) {
         const el = $('storageWarning');
         el.textContent = message;
@@ -676,7 +685,7 @@
       function failSafe(message) {
         blocked = true;
         warning(
-          message + ' 기존 자료 보호를 위해 저장과 동기화를 중단했습니다. 전체 백업 후 새로고침하세요.',
+          message + ' 저장 및 전송을 보호 모드로 전환했습니다. 클라우드 읽기는 가능합니다. 전체 백업으로 원본을 보관하세요.',
         );
         updateCloudStatus();
       }
@@ -714,14 +723,49 @@
           )
         );
       }
+      // 구버전의 normalizeRecord 및 applyOps가 허용한 캐시와 호환한다.
+      // 같은 ID + 같은 16개 필드만 합친다. 다른 내용은 절대로 하나로 덮지 않는다.
+      function inspectRows(rows) {
+        const result = { rows: [], duplicates: 0, conflicts: 0, invalid: 0, count: 0 };
+        if (!Array.isArray(rows)) {
+          result.invalid = 1;
+          return result;
+        }
+        result.count = rows.length;
+        const seen = new Map();
+        for (const [index, item] of rows.entries()) {
+          if (!item || typeof item !== 'object' || Array.isArray(item) ||
+              !CLOUD_FIELDS.every(f => item[f] == null || ['string','number','boolean'].includes(typeof item[f]))) {
+            result.invalid++;
+            continue;
+          }
+          if (!['string','number'].includes(typeof item.row_id) || !norm(item.row_id)) {
+            result.invalid++;
+            // 화면 확인용 ID만 부여한다. 이 결과는 읽기 전용이며 저장·전송하지 않는다.
+            result.rows.push(normalizeRecord({...item, row_id: 'invalid_preview_' + index}));
+            continue;
+          }
+          const row = normalizeRecord(item);
+          const full = JSON.stringify(CLOUD_FIELDS.map(f => row[f]));
+          const variants = seen.get(row.row_id) || new Set();
+          if (variants.has(full)) {
+            result.duplicates++;
+            continue;
+          }
+          if (variants.size) result.conflicts++;
+          variants.add(full);
+          seen.set(row.row_id, variants);
+          result.rows.push(row);
+        }
+        return result;
+      }
+      function describeRows(info) {
+        return '동일 중복 ' + info.duplicates + '개, 내용 충돌 ' + info.conflicts + '개, 형식 이상 ' + info.invalid + '개';
+      }
       function checkedRows(rows) {
-        if (
-          !Array.isArray(rows) ||
-          !rows.every(validRecord) ||
-          new Set(rows.map((r) => r.row_id)).size !== rows.length
-        )
-          throw Error('단어 형식 또는 중복된 행 ID를 확인하세요.');
-        return rows.map(normalizeRecord);
+        const info = inspectRows(rows);
+        if (info.invalid || info.conflicts) throw Error('단어 목록 검증: ' + describeRows(info));
+        return info.rows;
       }
       function validateOps(ops) {
         if (
@@ -759,54 +803,73 @@
         );
       }
       function readLocal() {
+        function issue(kind, message) { localIssues.push({kind, message}); }
+        function loadRows(key, label, kind, convert = x => x) {
+          try {
+            const data = parseStored(key, []);
+            const info = inspectRows(convert(data));
+            if (info.duplicates) localNotices.push(label + ' 동일 중복 ' + info.duplicates + '개를 한 번만 표시합니다.');
+            if (info.conflicts || info.invalid) issue(kind, label + ': ' + describeRows(info));
+            return info.rows;
+          } catch (e) {
+            issue(kind, label + ' 읽기 실패: ' + e.message);
+            return [];
+          }
+        }
         try {
           for (const key of tracked) raw.set(key, localStorage.getItem(key));
           cloudUrl = raw.get(LS_CLOUD_URL) ?? DEFAULT_CLOUD_URL;
-          if (raw.get(LS_CACHE) !== null) base = checkedRows(parseStored(LS_CACHE, []));
-          masterRows = base;
-          pending = validateOps(parseStored(LS_PENDING, []));
-          masterRows = applyOps(base, pending);
-          if (raw.get(LS_LEGACY_MIGRATED) !== '1') {
-            const old = parseStored(LS_LEGACY_CUSTOM, []);
-            if (!Array.isArray(old) || old.some((e) => !e || typeof e !== 'object'))
-              throw Error('이전 단어장을 확인하세요.');
-            legacy = checkedRows(old.map(legacyToRecord));
-            if (!base.length && legacy.length) masterRows = applyOps(legacy, pending);
-          }
-        } catch (err) {
-          failSafe('로컬 자료를 읽지 못했습니다. ' + err.message);
+        } catch (err) { issue('storage', '저장소 접근 실패: ' + err.message); }
+        base = loadRows(LS_CACHE, '로컬 캐시', 'cache');
+        try { pending = validateOps(parseStored(LS_PENDING, [])); }
+        catch (err) { issue('pending', '동기화 대기 내역 읽기 실패: ' + err.message); }
+        if (raw.get(LS_LEGACY_MIGRATED) !== '1') {
+          legacy = loadRows(LS_LEGACY_CUSTOM, '이전 단어장', 'legacy', data => {
+            if (!Array.isArray(data) || data.some(e => !e || typeof e !== 'object' || Array.isArray(e)))
+              throw Error('이전 형식 확인 필요');
+            return data.map(legacyToRecord);
+          });
         }
+        // 충돌한 원문들을 applyOps(Map)로 유실시키지 않고 그대로 확인한다.
+        const localRows = base.length ? base : legacy;
+        masterRows = localIssues.length ? localRows : applyOps(localRows, pending);
         try {
           const data = parseStored(LS_LAST_REFS, {});
           if (data && typeof data === 'object') refs = data;
-        } catch {
-          warning('최근 참고 정보를 읽지 못했습니다. 단어 목록은 유지됩니다.');
-        }
+        } catch { localNotices.push('최근 참고 정보 읽기 실패. 원본은 보관됩니다.'); }
         try {
           draft = parseStored(LS_DRAFT, null);
-          if (draft && !validDraft(draft)) throw Error();
-        } catch {
-          draft = null;
-          failSafe('임시 입력을 읽지 못했습니다.');
-        }
+          if (draft && !validDraft(draft)) throw Error('형식 이상');
+        } catch (err) { draft = null; issue('draft','임시 입력 읽기 실패: '+err.message); }
+        if (localIssues.length) failSafe(localIssues.map(i=>i.message).join(' · '));
+        else if (localNotices.length) warning(localNotices.join(' ') + ' 브라우저 원본은 동기화 전까지 그대로 유지됩니다.');
+      }
+      function canRepairCache() {
+        return blocked && localIssues.length > 0 &&
+          localIssues.every(i=>i.kind==='cache') &&
+          remotePreview && !remotePreview.unsafe && remotePreview.rows.length > 0;
       }
       function updateCloudStatus() {
         const n = pending.length;
-        cloudStatusPill.textContent = blocked
-          ? '저장 중지'
-          : busy
-            ? '동기화 중…'
-            : n
-              ? '로컬 저장됨 · 동기화 대기 ' + n + '건'
-              : cloudLoaded
-                ? '동기화 완료'
-                : masterRows.length
-                  ? '로컬 캐시 사용'
-                  : '로컬 모드';
-        for (const btn of [cloudConnectBtn, loadBtn, addBtn]) btn.disabled = busy || blocked;
+        const protect = readOnly();
+        cloudStatusPill.textContent = busy ? '동기화 중…'
+          : protect ? (previewActive ? '클라우드 읽기 전용 · 대기 ' + n + '건 보존' : '로컬 보호 모드 · 대기 ' + n + '건')
+          : n ? '로컬 저장됨 · 동기화 대기 ' + n + '건'
+          : cloudLoaded ? '동기화 완료' : masterRows.length ? '로컬 캐시 사용' : '로컬 모드';
+        cloudConnectBtn.disabled = busy;
+        cloudConnectBtn.textContent = protect ? '☁ 클라우드 읽기 / 재확인' : '☁ 클라우드 동기화';
+        for (const btn of [loadBtn, addBtn, $('resumeBtn'), $('restoreBtn')]) btn.disabled = busy || protect;
+        $('repairPanel').style.display = protect ? 'flex' : 'none';
+        $('localViewBtn').hidden = !remotePreview;
+        $('localViewBtn').disabled = busy;
+        $('localViewBtn').textContent = previewActive ? '로컬 자료 보기' : '서버 자료 보기';
+        $('repairCacheBtn').hidden = !canRepairCache();
+        $('repairCacheBtn').disabled = busy;
+        $('repairInfo').textContent = protect ? (previewActive ? '서버 원문 검색 중 · 원래 로컬 자료/대기 작업은 변경하지 않았습니다.' : '보호 모드 · 클라우드 버튼으로 원본 시트를 읽을 수 있습니다.') : '';
+        for (const btn of bodyEl.querySelectorAll('button[data-action]')) btn.disabled = busy || protect;
       }
       function commitOps(ops) {
-        if (busy) throw Error('동기화가 끝나면 다시 시도하세요.');
+        if (busy || readOnly()) throw Error('보호 모드 또는 동기화 진행 중에는 수정할 수 없습니다.');
         assertCurrent();
         const changes = new Map(pending.map((o) => [o.row_id, o]));
         for (const op of ops) changes.set(op.row_id, { ...op, op_id: makeId('op') });
@@ -907,22 +970,23 @@
             if (i === 2) throw error;
           }
         }
-        if (
-          data.version !== 'fast-sync-v9' ||
-          !Array.isArray(data.rows) ||
-          !data.rows.every(
-            (r) =>
-              Array.isArray(r) &&
-              r.length === CLOUD_FIELDS.length &&
-              norm(r[0]) &&
-              r.every((v) => v == null || ['string', 'number', 'boolean'].includes(typeof v)),
-          )
-        )
+        if (data.version !== 'fast-sync-v9' || !Array.isArray(data.rows))
           throw Error('서버 버전 또는 단어 목록 형식이 맞지 않습니다. 기존 자료를 유지합니다.');
-        const rows = checkedRows(data.rows.map(compactToRecord));
-        if (!rows.length && base.length)
-          throw Error('서버에서 빈 목록을 받았습니다. 원본 시트를 확인하세요.');
-        return { rows, revision: String(data.revision || '') };
+        let unusual = 0;
+        const mapped = data.rows.map(r => {
+          if (!Array.isArray(r) || r.length < 5 || r.length > CLOUD_FIELDS.length ||
+              !r.every(v=>v==null || ['string','number','boolean'].includes(typeof v))) {
+            unusual++;
+            return null;
+          }
+          return Object.fromEntries(CLOUD_FIELDS.map((key,i)=>[key,r[i] ?? '']));
+        });
+        const info = inspectRows(mapped);
+        if (!info.rows.length && (base.length || unusual || data.rows.length))
+          throw Error('서버에서 빈 목록 또는 유효하지 않은 목록을 받았습니다. 원본 시트를 확인하세요.');
+        return { rows: info.rows, revision: String(data.revision || ''),
+          unsafe: !!(info.duplicates || info.conflicts || info.invalid),
+          details: describeRows(info), count: data.rows.length };
       }
       async function sendOps(ops) {
         const token = makeId('sync');
@@ -1015,16 +1079,17 @@
         );
       }
       async function manualCloudConnect() {
-        if (busy || blocked || modalBackdrop.open) return;
+        if (busy || modalBackdrop.open) return;
         const input = prompt(
-          'Apps Script Web App URL (/exec)\n직접 관리하는 배포 주소만 사용하세요. WordsDB를 읽고 이 기기의 대기 내역을 전송합니다.\n비우면 로컬 모드로 전환합니다.',
+          blocked ? 'Apps Script Web App URL (/exec)\n보호 모드: 시트에서 읽기만 합니다. 로컬 자료와 서버는 변경하지 않습니다.' : 'Apps Script Web App URL (/exec)\n직접 관리하는 배포 주소만 사용하세요. 정상 목록이면 대기 내역을 병합합니다.\n비우면 로컬 모드로 전환합니다.',
           cloudUrl,
         );
         if (input === null) return;
         let previous = cloudUrl;
         try {
-          assertCurrent();
+          if (!blocked) assertCurrent();
           if (!norm(input)) {
+            if (readOnly()) return;
             write(LS_CLOUD_URL, '');
             cloudUrl = '';
             cloudLoaded = false;
@@ -1032,7 +1097,7 @@
           }
           const url = validateUrl(norm(input));
           if (
-            url !== (cloudUrl || DEFAULT_CLOUD_URL) &&
+            !blocked && url !== (cloudUrl || DEFAULT_CLOUD_URL) &&
             !confirm(
               '연결 주소를 변경하면 대기 중인 단어도 새 주소에 전송됩니다. 본인 소유의 동일한 단어장이 맞나요?',
             )
@@ -1043,6 +1108,16 @@
           updateCloudStatus();
           cloudUrl = url;
           const remote = await getWholeWords();
+          if (blocked || remote.unsafe) {
+            remotePreview = {...remote, url};
+            previewActive = true;
+            warning((localIssues.length ? localIssues.map(i=>i.message).join(' · ') + ' / ' : '') +
+              (remote.unsafe ? '서버 행 ID 확인 필요: ' + remote.details + '. ' : '') +
+              '서버 목록 ' + remote.rows.length.toLocaleString() + '개를 읽었습니다. 기존 캐시와 대기 작업은 유지됩니다. 시트에는 쓰지 않았습니다.');
+            return;
+          }
+          remotePreview = null;
+          previewActive = false;
           assertCurrent();
           const ops = mergeLegacy(remote.rows);
           if (!checkConflicts(remote.rows, ops)) return;
@@ -1081,6 +1156,7 @@
             warning('버전 표시는 갱신하지 못했습니다.');
           }
           cloudLoaded = true;
+          $('storageWarning').style.display = 'none';
           alert(
             '동기화 완료\n불러온 단어 ' +
               remote.rows.length.toLocaleString() +
@@ -1096,6 +1172,38 @@
           refreshAll();
           updateCloudStatus();
         }
+      }
+
+      function repairCache() {
+        if (!canRepairCache() || busy || modalBackdrop.open) return;
+        const remote = remotePreview;
+        if (remote.url !== validateUrl(cloudUrl || DEFAULT_CLOUD_URL)) {
+          alert('기존에 연결된 동일한 주소로 읽은 뒤 캐시를 복구하세요.');
+          return;
+        }
+        try {
+          for(const key of tracked) if(localStorage.getItem(key)!==raw.get(key))
+            throw Error('다른 탭에서 자료가 바뀌었습니다. 새로고침하세요.');
+          const unmatched = base.filter(row=>!remote.rows.some(r=>r.row_id===row.row_id &&
+            JSON.stringify(CLOUD_FIELDS.map(f=>r[f]))===JSON.stringify(CLOUD_FIELDS.map(f=>row[f])))).length;
+          if (!confirm('서버의 정상 목록 ' + remote.rows.length + '개로 로컬 캐시를 복구할까요?\n' +
+            '서버와 일치하지 않는 로컬 행 ' + unmatched + '개는 원래 캐시 백업에 남습니다.\n' +
+            '기존 캐시를 별도 복구 기록으로 먼저 저장합니다. 앱의 대기 작업, 임시 입력, 시트 원본은 변경하지 않습니다.')) return;
+          const archive = JSON.parse(localStorage.getItem(LS_CACHE_ARCHIVE) || '[]');
+          if(!Array.isArray(archive))throw Error('기존 복구 기록 형식을 확인하세요.');
+          const originalCache = raw.get(LS_CACHE);
+          if(!archive.some(x=>x.cache===originalCache)) {
+            archive.push({savedAt:new Date().toISOString(), cache:originalCache});
+            // 기록에 실패하면 캐시를 건드리지 않는다.
+            write(LS_CACHE_ARCHIVE, JSON.stringify(archive));
+          }
+          for(const key of tracked) if(localStorage.getItem(key)!==raw.get(key))
+            throw Error('다른 탭에서 자료가 바뀌었습니다.');
+          write(LS_CACHE, JSON.stringify(remote.rows));
+          // pending/legacy/draft/revision은 그대로 두고 정상 시작 경로에서 다시 읽는다.
+          alert('캐시 복구 완료. 대기 작업 및 이전 캐시 백업을 보존했습니다. 새로고침합니다.');
+          location.reload();
+        } catch(err) { alert('캐시를 변경하지 못했습니다. ' + err.message + ' 전체 백업으로 원본을 보관하세요.'); }
       }
 
       // 검색어와 단어 데이터를 HTML로 해석하지 않는다.
@@ -1174,6 +1282,7 @@
             btn.setAttribute('aria-label', record.spanish + ' ' + label);
             btn.dataset.id = record.row_id;
             btn.dataset.action = key;
+            btn.disabled = busy || readOnly();
             actions.append(btn);
           }
           tr.insertCell().append(actions);
@@ -1183,18 +1292,18 @@
         shownN.textContent = shown.toLocaleString();
       }
       function refreshAll() {
-        searchIndex = masterRows.map((record) => {
+        searchIndex = viewRows().map((record) => {
           const row = displayRow(record);
           return { record, row, text: row.join('␟').toLowerCase() };
         });
-        totalN.textContent = masterRows.length.toLocaleString();
-        customN.textContent = masterRows
+        totalN.textContent = viewRows().length.toLocaleString();
+        customN.textContent = viewRows()
           .filter((r) => r.source_kind === 'custom')
           .length.toLocaleString();
         onQuery();
       }
       function deleteEntry(id) {
-        if (busy || blocked || modalBackdrop.open) return;
+        if (busy || readOnly() || modalBackdrop.open) return;
         const r = masterRows.find((x) => x.row_id === id);
         if (draft?.editingId === id)
           return alert(
@@ -1286,7 +1395,7 @@
         }
       }
       function startEditor(id = null, resume = false) {
-        if (modalBackdrop.open || busy || blocked) return;
+        if (modalBackdrop.open || busy || readOnly()) return;
         if (draft && !resume) {
           if (id !== draft.editingId) {
             alert('미완성 입력이 있습니다. 먼저 이어서 저장하거나 작성을 취소하세요.');
@@ -1500,6 +1609,9 @@
         a.remove();
         setTimeout(() => URL.revokeObjectURL(url), 30000);
       }
+      function safeArchive() {
+        try { return localStorage.getItem(LS_CACHE_ARCHIVE); } catch { return null; }
+      }
       function exportBackup() {
         const storage = Object.create(null);
         try {
@@ -1511,7 +1623,7 @@
         download(
           'WordsDB_' + stamp.replace(/[:.]/g, '-') + '.json',
           'application/json;charset=utf-8',
-          JSON.stringify({ format: 'WordsDB-local-v12', createdAt: stamp, rows: masterRows, storage }),
+          JSON.stringify({ format: 'WordsDB-local-v12', createdAt: stamp, rows: masterRows, storage, recovery: { issues: localIssues, cacheArchive: safeArchive(), serverPreview: remotePreview ? { rows:remotePreview.rows, details:remotePreview.details } : null } }),
         );
       }
       // 외부 라이브러리, 연결 URL, 원래 브라우저 저장소 없이도 검색되는 읽기 전용 사본.
@@ -1540,7 +1652,7 @@
         draw();
       }
       function exportSnapshot() {
-        const data = JSON.stringify({ headers: COLS, rows: masterRows.map(displayRow) }).replace(
+        const data = JSON.stringify({ headers: COLS, rows: viewRows().map(displayRow) }).replace(
           /</g,
           '\\u003c',
         );
@@ -1564,6 +1676,7 @@
       ];
       function checkEmpty() {
         assertCurrent();
+        if (readOnly()) throw Error('보호 모드에서는 기존 자료를 덮어쓰는 복원을 진행하지 않습니다.');
         if (
           busy ||
           session ||
@@ -1658,6 +1771,12 @@
         else deleteEntry(id);
       });
       cloudConnectBtn.onclick = manualCloudConnect;
+      $('localViewBtn').onclick = () => {
+        previewActive = !previewActive;
+        refreshAll();
+        updateCloudStatus();
+      };
+      $('repairCacheBtn').onclick = repairCache;
       closeModalBtn.onclick = closeEditor;
       $('discardBtn').onclick = discardEditor;
       // 바깥 클릭으로 닫지 않는다. Escape도 닫기 버튼과 같은 임시 저장 절차를 거친다.
