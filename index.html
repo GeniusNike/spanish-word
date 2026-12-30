@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>스페인어 공부 통합 검색 · Manual Sync v14</title>
+    <title>스페인어 공부 통합 검색 · Manual Sync v15</title>
     <meta name="referrer" content="no-referrer" />
     <script defer src="xlsx.full.min.js"></script>
     <style>
@@ -353,6 +353,75 @@
           font-size: 16px;
         }
       }
+
+      #reviewBody {
+        font-size: 14px;
+        line-height: 1.55;
+      }
+      #reviewBody p {
+        margin: 6px 0 12px;
+      }
+      #reviewBody .entry {
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        margin: 10px 0;
+        padding: 10px 14px;
+        overflow-wrap: anywhere;
+      }
+      .entry summary {
+        cursor: pointer;
+        color: var(--text);
+      }
+      .entry summary b {
+        margin-right: 12px;
+        color: var(--green);
+      }
+      .entry small {
+        margin-left: 12px;
+        color: var(--muted);
+      }
+      .entry .row-id {
+        font-size: 12px;
+        color: var(--muted);
+        padding-top: 8px;
+      }
+      .entry .compare-wrap {
+        overflow: auto;
+        margin: 10px 0;
+      }
+      .compare-wrap td {
+        min-width: 110px;
+      }
+      .compare-wrap td:first-child {
+        min-width: 85px;
+        color: var(--muted);
+      }
+      #reviewBody .changed td {
+        background: rgba(255, 180, 90, 0.09);
+        color: #ffd9a4;
+      }
+      .choices {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .choices .btn {
+        padding: 7px 10px;
+        font-size: 13px;
+      }
+      .choices [aria-pressed='true'] {
+        border-color: var(--green);
+        color: var(--green);
+        background: #16363e;
+      }
+      #reviewBody .attention {
+        color: #ffc583;
+      }
+      #pendingBtn,
+      #reviewBtn {
+        padding: 6px 10px;
+        font-size: 13px;
+      }
     </style>
   </head>
   <body>
@@ -365,7 +434,7 @@
             불러와 저장한 변경 사항을 병합합니다.
           </div>
         </div>
-        <div style="font-size: 12px; color: var(--muted)">WordsDB Master · Manual Sync v14</div>
+        <div style="font-size: 12px; color: var(--muted)">WordsDB Master · Manual Sync v15</div>
       </header>
       <div class="card">
         <div class="toolbar">
@@ -387,7 +456,7 @@
           ⚠️ Excel 기능을 사용하려면 index.html과 같은 폴더에 xlsx.full.min.js가 있어야 합니다.
         </div>
         <div id="storageWarning" class="warn" role="alert"></div>
-        <div id="repairPanel" class="kpi" style="display:none">
+        <div id="repairPanel" class="kpi" style="display: none">
           <span id="repairInfo"></span>
           <button class="btn small" id="localViewBtn">로컬 자료 보기</button>
           <button class="btn small green" id="repairCacheBtn" hidden>캐시 복구</button>
@@ -396,6 +465,8 @@
           <span id="draftLabel"></span> <button class="btn green" id="resumeBtn">이어서 입력</button>
         </div>
         <div class="kpi">
+          <button class="btn small primary" id="pendingBtn">대기 내역</button>
+          <button class="btn small amber" id="reviewBtn" hidden>중복 및 충돌 확인</button>
           <span class="pill">총 <span id="totalN">0</span>개</span
           ><span class="pill">표시 <span id="shownN">0</span>개</span
           ><span class="pill">내추가 <span id="customN">0</span>개</span
@@ -425,6 +496,14 @@
       <input id="fileInput" type="file" accept=".xlsx,.xls" />
     </div>
 
+    <dialog id="reviewDialog" aria-labelledby="reviewTitle">
+      <div class="modal">
+        <div class="modal-head">
+          <b id="reviewTitle"></b><button class="btn" id="reviewClose">닫기</button>
+        </div>
+        <div class="modal-body" id="reviewBody"></div>
+      </div>
+    </dialog>
     <dialog id="modalBackdrop" aria-labelledby="modalTitle" aria-describedby="modalHint">
       <div class="modal">
         <div class="modal-head">
@@ -661,7 +740,7 @@
       }
       // v9 캐시(마지막 서버 상태) + 미전송 작업. 시작할 때 기존 저장소를 변경하지 않는다.
       const LS_DRAFT = 'spanish_vocab_form_draft_v12';
-      const LS_CACHE_ARCHIVE = "spanish_cache_recovery_archive_v14";
+      const LS_CACHE_ARCHIVE = 'spanish_cache_recovery_archive_v14';
       const tracked = [LS_CACHE, LS_PENDING, LS_LEGACY_CUSTOM, LS_LEGACY_MIGRATED, LS_CLOUD_URL];
       const raw = new Map();
       let base = [],
@@ -674,8 +753,271 @@
         blocked = false,
         cloudLoaded = false,
         cloudUrl = DEFAULT_CLOUD_URL;
-      let localIssues = [], localNotices = [], remotePreview = null, previewActive = false;
-      const viewRows = () => previewActive && remotePreview ? remotePreview.rows : masterRows;
+      let localIssues = [],
+        localNotices = [],
+        remotePreview = null,
+        previewActive = false;
+      // ID가 반복되면 동일한 행만 합치고 서로 다른 원문은 모두 보관한다.
+      // 대표 선택은 이 브라우저에만 적용한다. 중복 ID에 대한 서버 쓰기는 따로 보류한다.
+      const LS_REVIEW = 'spanish_vocab_review_v15';
+      tracked.push(LS_REVIEW);
+      let groups = new Map(),
+        holdReasons = new Map();
+      const reviewDialog = $('reviewDialog');
+      const recordKey = (r) => JSON.stringify(CLOUD_FIELDS.map((k) => r[k]));
+      function readGroups(list) {
+        if (!Array.isArray(list)) throw Error('중복 정보의 형식이 다릅니다.');
+        const map = new Map();
+        for (const group of list) {
+          if (
+            !group ||
+            !Array.isArray(group.variants) ||
+            !group.variants.length ||
+            !group.variants.every((r) => validRecord(r) && r.row_id === group.id) ||
+            !Number.isInteger(group.extra) ||
+            group.extra < 0 ||
+            map.has(group.id)
+          )
+            throw Error('중복 정보를 확인하세요.');
+          map.set(group.id, {
+            id: group.id,
+            variants: group.variants.map(normalizeRecord),
+            extra: group.extra,
+            choice: group.variants.some((r) => recordKey(normalizeRecord(r)) === group.choice)
+              ? group.choice
+              : null,
+          });
+        }
+        return map;
+      }
+      function groupRows(info) {
+        const map = new Map();
+        const byId = new Map();
+        for (const row of info.rows) {
+          if (!info.repeats.has(row.row_id)) continue;
+          if (!byId.has(row.row_id)) byId.set(row.row_id, []);
+          byId.get(row.row_id).push(row);
+        }
+        for (const [id, n] of info.repeats) {
+          const variants = byId.get(id);
+          const choice = groups.get(id)?.choice;
+          map.set(id, {
+            id,
+            variants,
+            extra: n + 1 - variants.length,
+            choice: variants.some((r) => recordKey(r) === choice) ? choice : null,
+          });
+        }
+        return map;
+      }
+      function primaryRows(rows, map) {
+        const byId = new Map();
+        for (const row of rows) {
+          if (!byId.has(row.row_id) || map.get(row.row_id)?.choice === recordKey(row))
+            byId.set(row.row_id, row);
+        }
+        return [...byId.values()];
+      }
+      function listRows() {
+        if (previewActive && remotePreview) return remotePreview.rows;
+        if (!groups.size) return masterRows;
+        const result = [];
+        for (const r of masterRows) {
+          const group = groups.get(r.row_id);
+          if (!group || group.variants.length < 2 || pending.some((o) => o.row_id === r.row_id))
+            result.push(r);
+          else
+            result.push(...group.variants.filter((v) => !group.choice || group.choice === recordKey(v)));
+        }
+        return result;
+      }
+      function duplicateStats(map) {
+        let copies = 0,
+          conflicts = 0;
+        for (const g of map.values()) {
+          copies += g.extra;
+          conflicts += g.variants.length - 1;
+        }
+        return { copies, conflicts };
+      }
+      function reasonFor(op, map) {
+        if (map.has(op.row_id)) return '서버 ID 중복';
+        if (op.type === 'upsert' && displayRow(op.row).some((v) => v.startsWith('=')))
+          return '등호(=)로 시작하는 값';
+        return '';
+      }
+      function updateReview() {
+        $('pendingBtn').textContent = '대기 내역 ' + pending.length + '건';
+        $('pendingBtn').disabled = busy;
+        $('reviewBtn').hidden = !groups.size;
+        $('reviewBtn').disabled = busy;
+        const { copies, conflicts } = duplicateStats(groups);
+        $('reviewBtn').textContent = '중복 ' + copies + ' · 충돌 ' + conflicts + ' 확인';
+      }
+      function element(tag, content = '', cls = '') {
+        const el = document.createElement(tag);
+        el.textContent = content;
+        if (cls) el.className = cls;
+        return el;
+      }
+      function compareRows(rows, labels) {
+        const wrap = element('div', '', 'compare-wrap'),
+          table = element('table');
+        const header = table.createTHead().insertRow();
+        for (const label of ['항목', ...labels]) header.append(element('th', label));
+        const body = table.createTBody();
+        const names = ['행 ID', '출처', ...COLS, '최초 등록', '마지막 수정'];
+        CLOUD_FIELDS.forEach((key, i) => {
+          const cells = rows.map((r) => norm(r[key]));
+          const differs = new Set(cells).size > 1;
+          if (
+            !cells.some(Boolean) ||
+            key === 'row_id' ||
+            (!differs && rows.length > 1 && !['spanish', 'korean', 'english'].includes(key))
+          )
+            return;
+          const tr = body.insertRow();
+          if (differs) tr.className = 'changed';
+          tr.insertCell().textContent = names[i];
+          for (const v of cells) tr.insertCell().textContent = v || '—';
+        });
+        wrap.append(table);
+        return wrap;
+      }
+      function showReview(kind) {
+        if (busy || modalBackdrop.open) return;
+        const list = $('reviewBody');
+        list.replaceChildren();
+        $('reviewTitle').textContent =
+          kind === 'pending' ? '동기화 대기 내역' : '서버 중복 및 충돌 확인';
+        if (kind === 'pending') {
+          const baseline = new Map(base.map((r) => [r.row_id, r]));
+          const held = pending.filter((o) => reasonFor(o, groups) || holdReasons.has(o.row_id)).length;
+          list.append(
+            element(
+              'p',
+              blocked
+                ? '보호 모드입니다. 읽을 수 있는 대기 내역만 표시합니다.'
+                : pending.length
+                  ? '전체 ' +
+                    pending.length +
+                    '건 · 확인 필요 ' +
+                    held +
+                    '건. 동기화하면 보낼 수 있는 항목부터 처리합니다.'
+                  : '현재 브라우저에 전송 대기 중인 작업이 없습니다.',
+            ),
+          );
+          for (const op of pending) {
+            const old = baseline.get(op.row_id),
+              r = op.row || old;
+            const why = reasonFor(op, groups) || holdReasons.get(op.row_id);
+            const item = element('details', '', 'entry');
+            const top = element('summary');
+            const action = op.type === 'delete' ? '삭제' : old ? '수정' : '추가';
+            top.append(
+              element('b', action),
+              element('span', [r?.spanish || op.row_id, r?.korean].filter(Boolean).join(' · ')),
+              element('small', why || '대기', why ? 'attention' : ''),
+            );
+            item.append(top, element('p', '행 ID  ' + op.row_id, 'row-id'));
+            if (r) item.append(compareRows([r], [action === '삭제' ? '삭제 예정' : '저장한 내용']));
+            if (groups.has(op.row_id)) {
+              const button = element('button', '중복 비교', 'btn small');
+              button.onclick = () => showReview('groups');
+              item.append(button);
+            } else if (op.row && !blocked) {
+              const button = element('button', '내용 수정', 'btn small');
+              button.onclick = () => {
+                reviewDialog.close();
+                startEditor(op.row_id);
+              };
+              item.append(button);
+            }
+            list.append(item);
+          }
+        } else {
+          list.append(
+            element(
+              'p',
+              '완전히 같은 행은 한 번만 표시합니다. 다른 값은 색으로 표시합니다. 여기서 고른 항목은 이 기기에서만 보이며, 시트 원본과 대기 내역은 바뀌지 않습니다.',
+            ),
+          );
+          const sorted = [...groups.values()].sort((a, b) => b.variants.length - a.variants.length);
+          for (const g of sorted) {
+            const conflict = g.variants.length > 1;
+            const item = element('details', '', 'entry');
+            item.open = conflict;
+            const summary = element('summary');
+            summary.append(
+              element('b', conflict ? '충돌' : '동일'),
+              element(
+                'span',
+                [...new Set(g.variants.map((r) => r.spanish || '스페인어 없음'))].join(' / '),
+              ),
+              element('small', '서버 ' + (g.extra + g.variants.length) + '행'),
+            );
+            item.append(summary, element('p', '행 ID  ' + g.id, 'row-id'));
+            const local = pending.find((o) => o.row_id === g.id);
+            const labels = g.variants.map((_, i) => '서버 ' + (i + 1));
+            item.append(
+              compareRows(
+                local?.row ? [...g.variants, local.row] : g.variants,
+                local?.row ? [...labels, '내 수정본'] : labels,
+              ),
+            );
+            if (local)
+              item.append(
+                element(
+                  'p',
+                  local.type === 'delete'
+                    ? '이 ID의 삭제는 전송 보류 중입니다.'
+                    : '내 수정본을 목록에 표시합니다. 이 ID의 수정은 전송 보류 중입니다.',
+                  'attention',
+                ),
+              );
+            if (conflict && !local) {
+              const controls = element('div', '', 'choices');
+              [...g.variants, null].forEach((r, i) => {
+                const choice = r ? recordKey(r) : null;
+                const btn = element(
+                  'button',
+                  r ? '서버 ' + (i + 1) + '만 표시' : '모두 표시',
+                  'btn small',
+                );
+                btn.setAttribute('aria-pressed', String(g.choice === choice));
+                btn.disabled = blocked;
+                btn.onclick = () => {
+                  try {
+                    assertCurrent();
+                    const next = new Map(groups);
+                    next.set(g.id, { ...g, choice });
+                    write(LS_REVIEW, JSON.stringify([...next.values()]));
+                    groups = next;
+                    for (const b of controls.children) b.setAttribute('aria-pressed', String(b === btn));
+                    refreshAll();
+                  } catch (e) {
+                    alert(e.message);
+                  }
+                };
+                controls.append(btn);
+              });
+              item.append(controls);
+            }
+            list.append(item);
+          }
+          list.append(
+            element(
+              'p',
+              '중복 ID의 수정·삭제만 보류합니다. 시트에서 해당 ID를 정리한 뒤 다시 동기화하세요. 다른 단어는 계속 저장할 수 있습니다.',
+              'hint',
+            ),
+          );
+        }
+        if (!reviewDialog.open) reviewDialog.showModal();
+        reviewDialog.firstElementChild.scrollTop = 0;
+      }
+
+      const viewRows = listRows;
       const readOnly = () => blocked || !!remotePreview;
       function warning(message) {
         const el = $('storageWarning');
@@ -685,7 +1027,8 @@
       function failSafe(message) {
         blocked = true;
         warning(
-          message + ' 저장 및 전송을 보호 모드로 전환했습니다. 클라우드 읽기는 가능합니다. 전체 백업으로 원본을 보관하세요.',
+          message +
+            ' 저장 및 전송을 보호 모드로 전환했습니다. 클라우드 읽기는 가능합니다. 전체 백업으로 원본을 보관하세요.',
         );
         updateCloudStatus();
       }
@@ -726,7 +1069,14 @@
       // 구버전의 normalizeRecord 및 applyOps가 허용한 캐시와 호환한다.
       // 같은 ID + 같은 16개 필드만 합친다. 다른 내용은 절대로 하나로 덮지 않는다.
       function inspectRows(rows) {
-        const result = { rows: [], duplicates: 0, conflicts: 0, invalid: 0, count: 0 };
+        const result = {
+          rows: [],
+          repeats: new Map(),
+          duplicates: 0,
+          conflicts: 0,
+          invalid: 0,
+          count: 0,
+        };
         if (!Array.isArray(rows)) {
           result.invalid = 1;
           return result;
@@ -734,20 +1084,27 @@
         result.count = rows.length;
         const seen = new Map();
         for (const [index, item] of rows.entries()) {
-          if (!item || typeof item !== 'object' || Array.isArray(item) ||
-              !CLOUD_FIELDS.every(f => item[f] == null || ['string','number','boolean'].includes(typeof item[f]))) {
+          if (
+            !item ||
+            typeof item !== 'object' ||
+            Array.isArray(item) ||
+            !CLOUD_FIELDS.every(
+              (f) => item[f] == null || ['string', 'number', 'boolean'].includes(typeof item[f]),
+            )
+          ) {
             result.invalid++;
             continue;
           }
-          if (!['string','number'].includes(typeof item.row_id) || !norm(item.row_id)) {
+          if (!['string', 'number'].includes(typeof item.row_id) || !norm(item.row_id)) {
             result.invalid++;
             // 화면 확인용 ID만 부여한다. 이 결과는 읽기 전용이며 저장·전송하지 않는다.
-            result.rows.push(normalizeRecord({...item, row_id: 'invalid_preview_' + index}));
+            result.rows.push(normalizeRecord({ ...item, row_id: 'invalid_preview_' + index }));
             continue;
           }
           const row = normalizeRecord(item);
-          const full = JSON.stringify(CLOUD_FIELDS.map(f => row[f]));
+          const full = JSON.stringify(CLOUD_FIELDS.map((f) => row[f]));
           const variants = seen.get(row.row_id) || new Set();
+          if (variants.size) result.repeats.set(row.row_id, (result.repeats.get(row.row_id) || 0) + 1);
           if (variants.has(full)) {
             result.duplicates++;
             continue;
@@ -760,7 +1117,15 @@
         return result;
       }
       function describeRows(info) {
-        return '동일 중복 ' + info.duplicates + '개, 내용 충돌 ' + info.conflicts + '개, 형식 이상 ' + info.invalid + '개';
+        return (
+          '동일 중복 ' +
+          info.duplicates +
+          '개, 내용 충돌 ' +
+          info.conflicts +
+          '개, 형식 이상 ' +
+          info.invalid +
+          '개'
+        );
       }
       function checkedRows(rows) {
         const info = inspectRows(rows);
@@ -803,12 +1168,15 @@
         );
       }
       function readLocal() {
-        function issue(kind, message) { localIssues.push({kind, message}); }
-        function loadRows(key, label, kind, convert = x => x) {
+        function issue(kind, message) {
+          localIssues.push({ kind, message });
+        }
+        function loadRows(key, label, kind, convert = (x) => x) {
           try {
             const data = parseStored(key, []);
             const info = inspectRows(convert(data));
-            if (info.duplicates) localNotices.push(label + ' 동일 중복 ' + info.duplicates + '개를 한 번만 표시합니다.');
+            if (info.duplicates)
+              localNotices.push(label + ' 동일 중복 ' + info.duplicates + '개를 한 번만 표시합니다.');
             if (info.conflicts || info.invalid) issue(kind, label + ': ' + describeRows(info));
             return info.rows;
           } catch (e) {
@@ -819,13 +1187,26 @@
         try {
           for (const key of tracked) raw.set(key, localStorage.getItem(key));
           cloudUrl = raw.get(LS_CLOUD_URL) ?? DEFAULT_CLOUD_URL;
-        } catch (err) { issue('storage', '저장소 접근 실패: ' + err.message); }
+        } catch (err) {
+          issue('storage', '저장소 접근 실패: ' + err.message);
+        }
+        try {
+          groups = readGroups(parseStored(LS_REVIEW, []));
+        } catch (e) {
+          localNotices.push('중복 정보를 다시 읽으려면 동기화하세요.');
+        }
         base = loadRows(LS_CACHE, '로컬 캐시', 'cache');
-        try { pending = validateOps(parseStored(LS_PENDING, [])); }
-        catch (err) { issue('pending', '동기화 대기 내역 읽기 실패: ' + err.message); }
+        try {
+          pending = validateOps(parseStored(LS_PENDING, []));
+        } catch (err) {
+          issue('pending', '동기화 대기 내역 읽기 실패: ' + err.message);
+        }
         if (raw.get(LS_LEGACY_MIGRATED) !== '1') {
-          legacy = loadRows(LS_LEGACY_CUSTOM, '이전 단어장', 'legacy', data => {
-            if (!Array.isArray(data) || data.some(e => !e || typeof e !== 'object' || Array.isArray(e)))
+          legacy = loadRows(LS_LEGACY_CUSTOM, '이전 단어장', 'legacy', (data) => {
+            if (
+              !Array.isArray(data) ||
+              data.some((e) => !e || typeof e !== 'object' || Array.isArray(e))
+            )
               throw Error('이전 형식 확인 필요');
             return data.map(legacyToRecord);
           });
@@ -836,37 +1217,65 @@
         try {
           const data = parseStored(LS_LAST_REFS, {});
           if (data && typeof data === 'object') refs = data;
-        } catch { localNotices.push('최근 참고 정보 읽기 실패. 원본은 보관됩니다.'); }
+        } catch {
+          localNotices.push('최근 참고 정보 읽기 실패. 원본은 보관됩니다.');
+        }
         try {
           draft = parseStored(LS_DRAFT, null);
           if (draft && !validDraft(draft)) throw Error('형식 이상');
-        } catch (err) { draft = null; issue('draft','임시 입력 읽기 실패: '+err.message); }
-        if (localIssues.length) failSafe(localIssues.map(i=>i.message).join(' · '));
-        else if (localNotices.length) warning(localNotices.join(' ') + ' 브라우저 원본은 동기화 전까지 그대로 유지됩니다.');
+        } catch (err) {
+          draft = null;
+          issue('draft', '임시 입력 읽기 실패: ' + err.message);
+        }
+        if (localIssues.length) failSafe(localIssues.map((i) => i.message).join(' · '));
+        else if (localNotices.length)
+          warning(localNotices.join(' ') + ' 브라우저 원본은 동기화 전까지 그대로 유지됩니다.');
       }
       function canRepairCache() {
-        return blocked && localIssues.length > 0 &&
-          localIssues.every(i=>i.kind==='cache') &&
-          remotePreview && !remotePreview.unsafe && remotePreview.rows.length > 0;
+        return (
+          blocked &&
+          localIssues.length > 0 &&
+          localIssues.every((i) => i.kind === 'cache') &&
+          remotePreview &&
+          !remotePreview.unsafe &&
+          remotePreview.rows.length > 0
+        );
       }
       function updateCloudStatus() {
         const n = pending.length;
         const protect = readOnly();
-        cloudStatusPill.textContent = busy ? '동기화 중…'
-          : protect ? (previewActive ? '클라우드 읽기 전용 · 대기 ' + n + '건 보존' : '로컬 보호 모드 · 대기 ' + n + '건')
-          : n ? '로컬 저장됨 · 동기화 대기 ' + n + '건'
-          : cloudLoaded ? '동기화 완료' : masterRows.length ? '로컬 캐시 사용' : '로컬 모드';
+        updateReview();
+        cloudStatusPill.textContent = busy
+          ? '동기화 중…'
+          : protect
+            ? previewActive
+              ? '클라우드 읽기 전용 · 대기 ' + n + '건 보존'
+              : '로컬 보호 모드 · 대기 ' + n + '건'
+            : n
+              ? '로컬 저장됨 · 동기화 대기 ' + n + '건'
+              : cloudLoaded
+                ? '동기화 완료'
+                : masterRows.length
+                  ? '로컬 캐시 사용'
+                  : '로컬 모드';
         cloudConnectBtn.disabled = busy;
         cloudConnectBtn.textContent = protect ? '☁ 클라우드 읽기 / 재확인' : '☁ 클라우드 동기화';
-        for (const btn of [loadBtn, addBtn, $('resumeBtn'), $('restoreBtn')]) btn.disabled = busy || protect;
+        for (const btn of [loadBtn, addBtn, $('resumeBtn'), $('restoreBtn')])
+          btn.disabled = busy || protect;
         $('repairPanel').style.display = protect ? 'flex' : 'none';
         $('localViewBtn').hidden = !remotePreview;
         $('localViewBtn').disabled = busy;
         $('localViewBtn').textContent = previewActive ? '로컬 자료 보기' : '서버 자료 보기';
         $('repairCacheBtn').hidden = !canRepairCache();
         $('repairCacheBtn').disabled = busy;
-        $('repairInfo').textContent = protect ? (previewActive ? '서버 원문 검색 중 · 원래 로컬 자료/대기 작업은 변경하지 않았습니다.' : '보호 모드 · 클라우드 버튼으로 원본 시트를 읽을 수 있습니다.') : '';
-        for (const btn of bodyEl.querySelectorAll('button[data-action]')) btn.disabled = busy || protect;
+        $('repairInfo').textContent = protect
+          ? previewActive
+            ? '서버 원문 검색 중 · 원래 로컬 자료/대기 작업은 변경하지 않았습니다.'
+            : '보호 모드 · 클라우드 버튼으로 원본 시트를 읽을 수 있습니다.'
+          : '';
+        for (const btn of bodyEl.querySelectorAll('button[data-action]'))
+          btn.disabled =
+            busy || protect || (btn.dataset.action !== 'review' && groups.has(btn.dataset.id));
       }
       function commitOps(ops) {
         if (busy || readOnly()) throw Error('보호 모드 또는 동기화 진행 중에는 수정할 수 없습니다.');
@@ -952,13 +1361,15 @@
           document.body.append(frame);
         });
       }
-      async function getWholeWords() {
-        try {
-          await jsonp('getManifest', 8000);
-        } catch {
-          /* 준비 요청은 실패해도 본 요청을 시도한다. */
+      async function getWholeWords(verify = false) {
+        if (!verify) {
+          try {
+            await jsonp('getManifest', 8000);
+          } catch {
+            /* 준비 요청은 실패해도 본 요청을 시도한다. */
+          }
+          await sleep(350);
         }
-        await sleep(350);
         let data;
         for (const [i, delay] of [0, 900, 1800].entries()) {
           await sleep(delay);
@@ -973,20 +1384,29 @@
         if (data.version !== 'fast-sync-v9' || !Array.isArray(data.rows))
           throw Error('서버 버전 또는 단어 목록 형식이 맞지 않습니다. 기존 자료를 유지합니다.');
         let unusual = 0;
-        const mapped = data.rows.map(r => {
-          if (!Array.isArray(r) || r.length < 5 || r.length > CLOUD_FIELDS.length ||
-              !r.every(v=>v==null || ['string','number','boolean'].includes(typeof v))) {
+        const mapped = data.rows.map((r) => {
+          if (
+            !Array.isArray(r) ||
+            r.length < 5 ||
+            r.length > CLOUD_FIELDS.length ||
+            !r.every((v) => v == null || ['string', 'number', 'boolean'].includes(typeof v))
+          ) {
             unusual++;
             return null;
           }
-          return Object.fromEntries(CLOUD_FIELDS.map((key,i)=>[key,r[i] ?? '']));
+          return Object.fromEntries(CLOUD_FIELDS.map((key, i) => [key, r[i] ?? '']));
         });
         const info = inspectRows(mapped);
-        if (!info.rows.length && (base.length || unusual || data.rows.length))
+        if (!info.rows.length && ((!verify && base.length) || unusual || data.rows.length))
           throw Error('서버에서 빈 목록 또는 유효하지 않은 목록을 받았습니다. 원본 시트를 확인하세요.');
-        return { rows: info.rows, revision: String(data.revision || ''),
-          unsafe: !!(info.duplicates || info.conflicts || info.invalid),
-          details: describeRows(info), count: data.rows.length };
+        return {
+          rows: info.rows,
+          revision: String(data.revision || ''),
+          groups: groupRows(info),
+          unsafe: !!info.invalid,
+          details: describeRows(info),
+          count: data.rows.length,
+        };
       }
       async function sendOps(ops) {
         const token = makeId('sync');
@@ -1049,13 +1469,137 @@
         }
         return [...changes.values()].map((o) => (o.op_id ? o : { ...o, op_id: makeId('op') }));
       }
-      function checkConflicts(rows, ops) {
+      // 각 행의 전송 결과를 확인한다. 시간 형식을 바꾸는 서버와 호환되도록 표시 열을 비교한다.
+      function sameContent(a, b) {
+        return !!a && !!b && JSON.stringify(displayRow(a)) === JSON.stringify(displayRow(b));
+      }
+      function partitionOps(ops, remote) {
+        const current = new Map(remote.rows.map((r) => [r.row_id, r]));
+        const ready = [],
+          already = [],
+          held = [];
+        holdReasons.clear();
+        for (const o of ops) {
+          const why = reasonFor(o, remote.groups);
+          if (why) {
+            holdReasons.set(o.row_id, why);
+            held.push(o);
+            continue;
+          }
+          if (o.type === 'delete' ? !current.has(o.row_id) : sameContent(o.row, current.get(o.row_id)))
+            already.push(o);
+          else ready.push(o);
+        }
+        return { ready, already, held };
+      }
+      async function syncAvailable(remote, url) {
+        const ops = mergeLegacy(remote.rows);
+        const { ready, held } = partitionOps(ops, remote);
+        const distinct = primaryRows(remote.rows, remote.groups);
+        if (!checkConflicts(distinct, ready, ops)) return false;
+        assertCurrent();
+        write(LS_CLOUD_URL, url);
+        // 기존 작업의 원문은 검증이 끝날 때까지 대기열에 남긴다.
+        if (JSON.stringify(ops) !== JSON.stringify(pending)) {
+          write(LS_PENDING, JSON.stringify(ops));
+          pending = ops;
+        }
+        let latest = remote,
+          issue = '';
+        if (ready.length) {
+          cloudStatusPill.textContent = '시트 저장 확인 중…';
+          try {
+            await sendOps(ready);
+            assertCurrent();
+            cloudStatusPill.textContent = '저장된 행 다시 확인 중…';
+            latest = await getWholeWords(true);
+            if (latest.unsafe) throw Error('서버 확인 목록에 형식 오류가 있습니다.');
+          } catch (e) {
+            // 기록 확인 실패 시 대기열 전체 보존. 다음 수동 동기화에서 이미 반영된 항목을 먼저 대조한다.
+            throw Error(e.message + ' 대기 내역을 유지했습니다.');
+          }
+        }
+        assertCurrent();
+        const actual = new Map(latest.rows.map((r) => [r.row_id, r]));
+        const remaining = [];
+        for (const o of ops) {
+          if (held.includes(o)) {
+            remaining.push(o);
+            continue;
+          }
+          const row = actual.get(o.row_id);
+          const ok =
+            !latest.groups.has(o.row_id) && (o.type === 'delete' ? !row : sameContent(o.row, row));
+          if (!ok) {
+            remaining.push(o);
+            holdReasons.set(o.row_id, '시트 반영 미확인');
+          }
+        }
+        const nextBase = primaryRows(latest.rows, latest.groups);
+        const confirmed = ops.length - remaining.length;
+        // 동시에 다른 기기가 삭제하거나 변경한 무관한 행은 동기화 중 임의로 덮어쓰지 않는다.
+        if (ready.length) {
+          const touched = new Set(ready.map((o) => o.row_id));
+          const vanished = remote.rows.some((r) => !touched.has(r.row_id) && !actual.has(r.row_id));
+          if (vanished)
+            throw Error(
+              '확인 중 다른 서버 행도 사라져 대기 내역을 보존했습니다. 시트를 먼저 확인하세요.',
+            );
+        }
+        // 확인 전 캐시/대기열 삭제 금지. 대기 작업은 기준 캐시 위에 따로 적용한다.
+        write(LS_REVIEW, JSON.stringify([...latest.groups.values()]));
+        groups = latest.groups;
+        write(LS_CACHE, JSON.stringify(nextBase));
+        base = nextBase;
+        masterRows = applyOps(base, pending);
+        write(LS_LEGACY_MIGRATED, '1');
+        legacy = [];
+        if (ops.length) {
+          write(LS_PENDING, JSON.stringify(remaining));
+          pending = remaining;
+        }
+        masterRows = applyOps(base, pending);
+        try {
+          write(LS_CACHE_REVISION, latest.revision);
+        } catch {
+          issue = '버전 정보 저장 실패';
+        }
+        cloudLoaded = true;
+        const { copies, conflicts } = duplicateStats(groups);
+        const message = remaining.length
+          ? '저장 확인 ' + confirmed + '건 · 전송 대기 ' + remaining.length + '건'
+          : '저장 확인 ' + confirmed + '건 · 대기 0건';
+        if (remaining.length || issue) {
+          warning(
+            [message, ...new Set(holdReasons.values()), issue, '대기 내역에서 확인하세요.']
+              .filter(Boolean)
+              .join(' · '),
+          );
+        } else $('storageWarning').style.display = 'none';
+        const note = groups.size
+          ? '\n동일 중복 ' + copies + '개 · 내용 충돌 ' + conflicts + '개는 별도 관리합니다.'
+          : '';
+        alert(
+          (remaining.length ? '일부 작업 대기 중' : '동기화 완료') +
+            '\n' +
+            message +
+            '\n서버에서 읽은 목록 ' +
+            latest.rows.length.toLocaleString() +
+            '개' +
+            note +
+            (remaining.length ? '\n' + [...new Set(holdReasons.values())].join(' · ') : ''),
+        );
+        return true;
+      }
+
+      function checkConflicts(rows, ops, allOps = ops) {
         const local = new Map(base.map((r) => [r.row_id, r])),
           remote = new Map(rows.map((r) => [r.row_id, r]));
-        const ids = new Set(ops.map((o) => o.row_id));
+        const ids = new Set(allOps.map((o) => o.row_id));
         const missing = base.filter((r) => !remote.has(r.row_id) && !ids.has(r.row_id));
         const same = (a, b) => a && b && JSON.stringify(displayRow(a)) === JSON.stringify(displayRow(b));
         const conflicts = ops.filter((o) => {
+          if (groups.has(o.row_id)) return true;
           const prev = local.get(o.row_id),
             next = remote.get(o.row_id);
           if (!next) return prev && o.type !== 'delete';
@@ -1079,9 +1623,11 @@
         );
       }
       async function manualCloudConnect() {
-        if (busy || modalBackdrop.open) return;
+        if (busy || modalBackdrop.open || reviewDialog.open) return;
         const input = prompt(
-          blocked ? 'Apps Script Web App URL (/exec)\n보호 모드: 시트에서 읽기만 합니다. 로컬 자료와 서버는 변경하지 않습니다.' : 'Apps Script Web App URL (/exec)\n직접 관리하는 배포 주소만 사용하세요. 정상 목록이면 대기 내역을 병합합니다.\n비우면 로컬 모드로 전환합니다.',
+          blocked
+            ? 'Apps Script Web App URL (/exec)\n보호 모드: 시트에서 읽기만 합니다. 로컬 자료와 서버는 변경하지 않습니다.'
+            : 'Apps Script Web App URL (/exec)\n직접 관리하는 배포 주소만 사용하세요. 정상 목록이면 대기 내역을 병합합니다.\n비우면 로컬 모드로 전환합니다.',
           cloudUrl,
         );
         if (input === null) return;
@@ -1097,7 +1643,8 @@
           }
           const url = validateUrl(norm(input));
           if (
-            !blocked && url !== (cloudUrl || DEFAULT_CLOUD_URL) &&
+            !blocked &&
+            url !== (cloudUrl || DEFAULT_CLOUD_URL) &&
             !confirm(
               '연결 주소를 변경하면 대기 중인 단어도 새 주소에 전송됩니다. 본인 소유의 동일한 단어장이 맞나요?',
             )
@@ -1109,65 +1656,25 @@
           cloudUrl = url;
           const remote = await getWholeWords();
           if (blocked || remote.unsafe) {
-            remotePreview = {...remote, url};
+            remotePreview = { ...remote, url };
             previewActive = true;
-            warning((localIssues.length ? localIssues.map(i=>i.message).join(' · ') + ' / ' : '') +
-              (remote.unsafe ? '서버 행 ID 확인 필요: ' + remote.details + '. ' : '') +
-              '서버 목록 ' + remote.rows.length.toLocaleString() + '개를 읽었습니다. 기존 캐시와 대기 작업은 유지됩니다. 시트에는 쓰지 않았습니다.');
+            warning(
+              (localIssues.length ? localIssues.map((i) => i.message).join(' · ') + ' / ' : '') +
+                (remote.unsafe ? '서버 행 ID 확인 필요: ' + remote.details + '. ' : '') +
+                '서버 목록 ' +
+                remote.rows.length.toLocaleString() +
+                '개를 읽었습니다. 기존 캐시와 대기 작업은 유지됩니다. 시트에는 쓰지 않았습니다.',
+            );
             return;
           }
           remotePreview = null;
           previewActive = false;
           assertCurrent();
-          const ops = mergeLegacy(remote.rows);
-          if (!checkConflicts(remote.rows, ops)) return;
-          if (ops.some((o) => o.row && displayRow(o.row).some((v) => v.startsWith('='))))
-            throw Error(
-              '등호(=)로 시작하는 항목이 있어 수식 입력을 막았습니다. 해당 값을 수정한 후 다시 동기화하세요.',
-            );
-          assertCurrent();
-          const merged = applyOps(remote.rows, ops);
-          write(LS_CLOUD_URL, url);
-          previous = url;
-          if (ops.length) {
-            write(LS_PENDING, JSON.stringify(ops));
-            pending = ops;
-          }
-          // 서버가 확인되기 전에는 대기 작업을 절대 비우지 않는다.
-          let revision = remote.revision;
-          if (ops.length) {
-            cloudStatusPill.textContent = 'Sheet 저장 확인 중…';
-            const info = await sendOps(ops);
-            revision = String(info.revision || revision);
-          }
-          assertCurrent();
-          write(LS_CACHE, JSON.stringify(merged));
-          base = merged;
-          masterRows = merged;
-          write(LS_LEGACY_MIGRATED, '1');
-          legacy = [];
-          if (ops.length) {
-            write(LS_PENDING, '[]');
-            pending = [];
-          }
-          try {
-            write(LS_CACHE_REVISION, revision);
-          } catch {
-            warning('버전 표시는 갱신하지 못했습니다.');
-          }
-          cloudLoaded = true;
-          $('storageWarning').style.display = 'none';
-          alert(
-            '동기화 완료\n불러온 단어 ' +
-              remote.rows.length.toLocaleString() +
-              '개 · 반영 확인 ' +
-              ops.length +
-              '건',
-          );
+          if (await syncAvailable(remote, url)) previous = url;
         } catch (error) {
           alert('동기화 중단\n' + error.message);
         } finally {
-          cloudUrl = previous;
+          cloudUrl = raw.get(LS_CLOUD_URL) ?? previous;
           busy = false;
           refreshAll();
           updateCloudStatus();
@@ -1182,28 +1689,49 @@
           return;
         }
         try {
-          for(const key of tracked) if(localStorage.getItem(key)!==raw.get(key))
-            throw Error('다른 탭에서 자료가 바뀌었습니다. 새로고침하세요.');
-          const unmatched = base.filter(row=>!remote.rows.some(r=>r.row_id===row.row_id &&
-            JSON.stringify(CLOUD_FIELDS.map(f=>r[f]))===JSON.stringify(CLOUD_FIELDS.map(f=>row[f])))).length;
-          if (!confirm('서버의 정상 목록 ' + remote.rows.length + '개로 로컬 캐시를 복구할까요?\n' +
-            '서버와 일치하지 않는 로컬 행 ' + unmatched + '개는 원래 캐시 백업에 남습니다.\n' +
-            '기존 캐시를 별도 복구 기록으로 먼저 저장합니다. 앱의 대기 작업, 임시 입력, 시트 원본은 변경하지 않습니다.')) return;
+          for (const key of tracked)
+            if (localStorage.getItem(key) !== raw.get(key))
+              throw Error('다른 탭에서 자료가 바뀌었습니다. 새로고침하세요.');
+          const unmatched = base.filter(
+            (row) =>
+              !remote.rows.some(
+                (r) =>
+                  r.row_id === row.row_id &&
+                  JSON.stringify(CLOUD_FIELDS.map((f) => r[f])) ===
+                    JSON.stringify(CLOUD_FIELDS.map((f) => row[f])),
+              ),
+          ).length;
+          if (
+            !confirm(
+              '서버에서 읽은 목록 ' +
+                remote.rows.length +
+                '개로 로컬 캐시를 복구할까요? 서로 다른 중복 행은 비교 목록에 따로 보관합니다.\n' +
+                '서버와 일치하지 않는 로컬 행 ' +
+                unmatched +
+                '개는 원래 캐시 백업에 남습니다.\n' +
+                '기존 캐시를 별도 복구 기록으로 먼저 저장합니다. 앱의 대기 작업, 임시 입력, 시트 원본은 변경하지 않습니다.',
+            )
+          )
+            return;
           const archive = JSON.parse(localStorage.getItem(LS_CACHE_ARCHIVE) || '[]');
-          if(!Array.isArray(archive))throw Error('기존 복구 기록 형식을 확인하세요.');
+          if (!Array.isArray(archive)) throw Error('기존 복구 기록 형식을 확인하세요.');
           const originalCache = raw.get(LS_CACHE);
-          if(!archive.some(x=>x.cache===originalCache)) {
-            archive.push({savedAt:new Date().toISOString(), cache:originalCache});
+          if (!archive.some((x) => x.cache === originalCache)) {
+            archive.push({ savedAt: new Date().toISOString(), cache: originalCache });
             // 기록에 실패하면 캐시를 건드리지 않는다.
             write(LS_CACHE_ARCHIVE, JSON.stringify(archive));
           }
-          for(const key of tracked) if(localStorage.getItem(key)!==raw.get(key))
-            throw Error('다른 탭에서 자료가 바뀌었습니다.');
-          write(LS_CACHE, JSON.stringify(remote.rows));
+          for (const key of tracked)
+            if (localStorage.getItem(key) !== raw.get(key))
+              throw Error('다른 탭에서 자료가 바뀌었습니다.');
+          write(LS_REVIEW, JSON.stringify([...remote.groups.values()]));
+          write(LS_CACHE, JSON.stringify(primaryRows(remote.rows, remote.groups)));
           // pending/legacy/draft/revision은 그대로 두고 정상 시작 경로에서 다시 읽는다.
           alert('캐시 복구 완료. 대기 작업 및 이전 캐시 백업을 보존했습니다. 새로고침합니다.');
           location.reload();
-        } catch(err) { alert('캐시를 변경하지 못했습니다. ' + err.message + ' 전체 백업으로 원본을 보관하세요.'); }
+        } catch (err) {
+          alert('캐시를 변경하지 못했습니다. ' + err.message + ' 전체 백업으로 원본을 보관하세요.');
+        }
       }
 
       // 검색어와 단어 데이터를 HTML로 해석하지 않는다.
@@ -1271,13 +1799,16 @@
           for (const v of row) highlight(tr.insertCell(), v, emphasis);
           const actions = document.createElement('div');
           actions.className = 'row-actions';
-          for (const [key, label, style] of [
-            ['E', '수정', 'amber'],
-            ['D', '삭제', 'danger'],
-          ]) {
+          const review = groups.has(record.row_id) && !readOnly();
+          for (const [key, label, style] of review
+            ? [['review', 'ID 중복 확인', 'amber']]
+            : [
+                ['E', '수정', 'amber'],
+                ['D', '삭제', 'danger'],
+              ]) {
             const btn = document.createElement('button');
             btn.className = 'btn small ' + style;
-            btn.textContent = key;
+            btn.textContent = key === 'review' ? '비교' : key;
             btn.title = label;
             btn.setAttribute('aria-label', record.spanish + ' ' + label);
             btn.dataset.id = record.row_id;
@@ -1292,12 +1823,13 @@
         shownN.textContent = shown.toLocaleString();
       }
       function refreshAll() {
-        searchIndex = viewRows().map((record) => {
+        const displayed = viewRows();
+        searchIndex = displayed.map((record) => {
           const row = displayRow(record);
           return { record, row, text: row.join('␟').toLowerCase() };
         });
-        totalN.textContent = viewRows().length.toLocaleString();
-        customN.textContent = viewRows()
+        totalN.textContent = displayed.length.toLocaleString();
+        customN.textContent = displayed
           .filter((r) => r.source_kind === 'custom')
           .length.toLocaleString();
         onQuery();
@@ -1460,7 +1992,7 @@
         }
         const id = session.editingId;
         let record = id ? masterRows.find((r) => r.row_id === id) : null;
-        if (id && (!record || !sameValues(record, session.original))) {
+        if (id && (groups.has(id) || !record || !sameValues(record, session.original))) {
           if (
             !confirm(
               '원래 단어가 삭제되었거나 바뀌었습니다. 기존 내용을 유지하고 별도 단어로 저장할까요?',
@@ -1516,7 +2048,7 @@
 
       function exportCustom() {
         if (typeof XLSX === 'undefined') return alert('xlsx.full.min.js 파일이 없습니다.');
-        const rows = masterRows
+        const rows = viewRows()
           .filter((r) => r.source_kind === 'custom')
           .map((r) => Object.fromEntries(COLS.map((c, i) => [c, displayRow(r)[i]])));
         if (!rows.length) return alert('내추가 단어가 없습니다.');
@@ -1610,7 +2142,11 @@
         setTimeout(() => URL.revokeObjectURL(url), 30000);
       }
       function safeArchive() {
-        try { return localStorage.getItem(LS_CACHE_ARCHIVE); } catch { return null; }
+        try {
+          return localStorage.getItem(LS_CACHE_ARCHIVE);
+        } catch {
+          return null;
+        }
       }
       function exportBackup() {
         const storage = Object.create(null);
@@ -1623,7 +2159,19 @@
         download(
           'WordsDB_' + stamp.replace(/[:.]/g, '-') + '.json',
           'application/json;charset=utf-8',
-          JSON.stringify({ format: 'WordsDB-local-v12', createdAt: stamp, rows: masterRows, storage, recovery: { issues: localIssues, cacheArchive: safeArchive(), serverPreview: remotePreview ? { rows:remotePreview.rows, details:remotePreview.details } : null } }),
+          JSON.stringify({
+            format: 'WordsDB-local-v12',
+            createdAt: stamp,
+            rows: masterRows,
+            storage,
+            recovery: {
+              issues: localIssues,
+              cacheArchive: safeArchive(),
+              serverPreview: remotePreview
+                ? { rows: remotePreview.rows, details: remotePreview.details }
+                : null,
+            },
+          }),
         );
       }
       // 외부 라이브러리, 연결 URL, 원래 브라우저 저장소 없이도 검색되는 읽기 전용 사본.
@@ -1673,6 +2221,7 @@
         LS_LEGACY_CUSTOM,
         LS_LEGACY_MIGRATED,
         LS_DRAFT,
+        LS_REVIEW,
       ];
       function checkEmpty() {
         assertCurrent();
@@ -1693,13 +2242,15 @@
         checkEmpty();
         const backup = JSON.parse(await file.text());
         if (backup?.format !== 'WordsDB-local-v12' || !backup.storage)
-          throw Error('WordsDB v12 또는 v13에서 만든 JSON 백업 파일을 선택하세요.');
+          throw Error('WordsDB v12~v15 JSON 백업 파일을 선택하세요.');
         const saved = backup.storage;
+        if (!Object.hasOwn(saved, LS_REVIEW)) saved[LS_REVIEW] = null;
         for (const key of backupKeys) {
           if (saved[key] !== null && typeof saved[key] !== 'string')
             throw Error('백업 항목을 읽지 못했습니다.');
         }
         const parse = (k, d) => (saved[k] === null ? d : JSON.parse(saved[k]));
+        readGroups(parse(LS_REVIEW, []));
         const rows = checkedRows(backup.rows);
         const cache = checkedRows(parse(LS_CACHE, []));
         const ops = validateOps(parse(LS_PENDING, []));
@@ -1767,9 +2318,13 @@
         const button = e.target.closest('button[data-action]');
         if (!button) return;
         const { action, id } = button.dataset;
-        if (action === 'E') startEditor(id);
+        if (action === 'review') showReview('groups');
+        else if (action === 'E') startEditor(id);
         else deleteEntry(id);
       });
+      $('pendingBtn').onclick = () => showReview('pending');
+      $('reviewBtn').onclick = () => showReview('groups');
+      $('reviewClose').onclick = () => reviewDialog.close();
       cloudConnectBtn.onclick = manualCloudConnect;
       $('localViewBtn').onclick = () => {
         previewActive = !previewActive;
@@ -1822,6 +2377,7 @@
       window.addEventListener(
         'keydown',
         (e) => {
+          if (reviewDialog.open) return;
           if (e.isComposing || e.keyCode === 229 || e.repeat || e.defaultPrevented) return;
           const mod = e.ctrlKey || e.metaKey || e.altKey;
           const digit = e.code?.match(/^(?:Digit|Numpad)([123])$/)?.[1] || e.key;
